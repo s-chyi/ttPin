@@ -24,9 +24,8 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const [resourceId, setResourceId] = useState('');
-  // Azure CLI login state
-  const [azCliLoggedIn, setAzCliLoggedIn] = useState(false);
-  const [azCliChecking, setAzCliChecking] = useState(false);
+  // Client-credentials token cache state (set by handleSave / cleared on mode switch)
+  const [, setTokenValid] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -56,19 +55,10 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
         if (savedClientSecret) setClientSecret(savedClientSecret);
         if (savedResourceId) setResourceId(savedResourceId);
 
-        // Check if az-cli is logged in
-        if (savedAuthMode === 'entra-az-cli') {
-          try {
-            await translatorService.azCliCheckLogin();
-            setAzCliLoggedIn(true);
-          } catch {
-            setAzCliLoggedIn(false);
-          }
-        }
         // Check if client-credentials token is valid
         if (savedAuthMode === 'entra-client-credentials') {
           const hasToken = await translatorService.entraTokenStatus();
-          setAzCliLoggedIn(hasToken);
+          setTokenValid(hasToken);
         }
       } catch (error) {
         console.error('Failed to load settings:', error);
@@ -78,8 +68,6 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
     loadSettings();
   }, []);
 
-  const isEntra = authMode.startsWith('entra');
-  const isAzCli = authMode === 'entra-az-cli';
   const isClientCredentials = authMode === 'entra-client-credentials';
 
   const handleSave = async () => {
@@ -94,11 +82,6 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
 
     if (authMode === 'key') {
       if (!key.trim() || !region.trim()) {
-        setErrorMessage(t('settings.error.requiredFields'));
-        return;
-      }
-    } else if (isAzCli) {
-      if (!region.trim()) {
         setErrorMessage(t('settings.error.requiredFields'));
         return;
       }
@@ -119,7 +102,7 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
           clientId.trim(),
           clientSecret.trim(),
         );
-        setAzCliLoggedIn(true);
+        setTokenValid(true);
       }
 
       const store = await Store.load('settings.json');
@@ -147,20 +130,6 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
     }
   };
 
-  const handleAzCliCheck = async () => {
-    setErrorMessage('');
-    setAzCliChecking(true);
-    try {
-      await translatorService.azCliCheckLogin();
-      setAzCliLoggedIn(true);
-    } catch (error) {
-      setAzCliLoggedIn(false);
-      setErrorMessage(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAzCliChecking(false);
-    }
-  };
-
   const handleAuthModeChange = async (mode: AuthMode) => {
     setAuthMode(mode);
     setErrorMessage('');
@@ -168,8 +137,7 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
     // Clear token when switching modes
     if (mode !== authMode) {
       await translatorService.entraClearToken();
-      setAzCliLoggedIn(false);
-      setAzCliChecking(false);
+      setTokenValid(false);
     }
   };
 
@@ -200,16 +168,6 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
                   onChange={() => handleAuthModeChange('key')}
                 />
                 {t('settings.azure.authModeKey')}
-              </label>
-              <label className="ttPinRadioLabel">
-                <input
-                  type="radio"
-                  name="authMode"
-                  value="entra-az-cli"
-                  checked={authMode === 'entra-az-cli'}
-                  onChange={() => handleAuthModeChange('entra-az-cli')}
-                />
-                {t('settings.azure.authModeAzCli')}
               </label>
               <label className="ttPinRadioLabel">
                 <input
@@ -267,7 +225,7 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
           )}
 
           {/* Entra ID shared fields */}
-          {isEntra && !isAzCli && (
+          {isClientCredentials && (
             <>
               <div className="ttPinFormGroup">
                 <label htmlFor="tenantId">{t('settings.azure.tenantId')} *</label>
@@ -293,51 +251,16 @@ export function Settings({ onClose, onConfigSaved }: SettingsProps) {
                 />
               </div>
 
-              {isClientCredentials && (
-                <div className="ttPinFormGroup">
-                  <label htmlFor="clientSecret">{t('settings.azure.clientSecret')} *</label>
-                  <input
-                    id="clientSecret"
-                    type="password"
-                    value={clientSecret}
-                    onChange={(e) => setClientSecret(e.target.value)}
-                    placeholder="client secret value"
-                    className="ttPinInput"
-                  />
-                </div>
-              )}
-            </>
-          )}
-
-          {/* Azure CLI mode: region + check button */}
-          {isAzCli && (
-            <>
               <div className="ttPinFormGroup">
-                <label htmlFor="region">{t('settings.azure.region')} *</label>
+                <label htmlFor="clientSecret">{t('settings.azure.clientSecret')} *</label>
                 <input
-                  id="region"
-                  type="text"
-                  value={region}
-                  onChange={(e) => setRegion(e.target.value)}
-                  placeholder="eastus / westus2 / ..."
+                  id="clientSecret"
+                  type="password"
+                  value={clientSecret}
+                  onChange={(e) => setClientSecret(e.target.value)}
+                  placeholder="client secret value"
                   className="ttPinInput"
                 />
-                <small className="ttPinHelpText">{t('settings.azure.regionHelpEntra')}</small>
-              </div>
-
-              <div className="ttPinFormGroup">
-                <small className="ttPinHelpText">{t('settings.azure.azCliHelp')}</small>
-                {azCliLoggedIn ? (
-                  <div className="ttPinSuccessMessage">{t('settings.azure.azCliLoggedIn')}</div>
-                ) : (
-                  <button
-                    className="ttPinButton ttPinButtonSecondary"
-                    onClick={handleAzCliCheck}
-                    disabled={azCliChecking}
-                  >
-                    {azCliChecking ? t('common.loading') : t('settings.azure.azCliCheck')}
-                  </button>
-                )}
               </div>
             </>
           )}

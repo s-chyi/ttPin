@@ -68,9 +68,6 @@ async function loadTranslatorConfigFromStore(): Promise<AzureConfig | null> {
     // For key mode, key and region are required
     if (authMode === 'key' && (!key || !region)) return null;
 
-    // For az-cli, only region is needed (for TTS)
-    if (authMode === 'entra-az-cli' && !region) return null;
-
     // For client-credentials, tenantId and clientId are required
     if (authMode === 'entra-client-credentials' && (!tenantId || !clientId)) return null;
 
@@ -303,17 +300,11 @@ function App() {
     region: string;
     authMode?: string;
     resourceId?: string;
-    translateEndpoint?: string;
   } | null> => {
     // Prefer in-memory config (already loaded from Store), fallback to Store for safety.
     const cfg = translatorService.getConfig();
     if (cfg) {
       const mode = cfg.authMode || 'key';
-      if (mode === 'entra-az-cli') {
-        const region = cfg.region?.trim();
-        if (!region) return null;
-        return { key: '', region, authMode: 'az-cli', translateEndpoint: cfg.translateEndpoint };
-      }
       if (mode === 'entra-client-credentials') {
         const region = cfg.region?.trim();
         if (!region) return null;
@@ -330,12 +321,7 @@ function App() {
       const key = (await store.get<string>('azure.key')) || '';
       const region = (await store.get<string>('azure.region')) || '';
       const resourceId = (await store.get<string>('azure.resourceId')) || '';
-      const endpoint = (await store.get<string>('azure.translateEndpoint')) || '';
 
-      if (authMode === 'entra-az-cli') {
-        if (!region.trim()) return null;
-        return { key: '', region, authMode: 'az-cli', translateEndpoint: endpoint };
-      }
       if (authMode === 'entra-client-credentials') {
         if (!region.trim()) return null;
         return { key: '', region, authMode: 'entra', resourceId };
@@ -428,7 +414,6 @@ function App() {
           text: normalized,
           auth_mode: creds.authMode || 'key',
           resource_id: creds.resourceId || null,
-          translate_endpoint: creds.translateEndpoint || null,
         },
       } as unknown as Record<string, unknown>);
 

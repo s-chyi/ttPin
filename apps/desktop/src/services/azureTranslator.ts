@@ -9,7 +9,7 @@
  *    GET {languagesEndpoint}?api-version=2025-10-01-preview&scope=translation
  */
 
-export type AuthMode = 'key' | 'entra-az-cli' | 'entra-client-credentials';
+export type AuthMode = 'key' | 'entra-client-credentials';
 
 export interface AzureConfig {
   translateEndpoint: string;
@@ -187,11 +187,6 @@ export class AzureTranslatorService {
       return !!this.config.key && !!this.config.region;
     }
 
-    if (mode === 'entra-az-cli') {
-      // Azure CLI mode only needs endpoint + region (for TTS) + deploymentName
-      return !!this.config.region;
-    }
-
     if (mode === 'entra-client-credentials') {
       return !!this.config.tenantId && !!this.config.clientId && !!this.config.clientSecret;
     }
@@ -278,7 +273,7 @@ export class AzureTranslatorService {
     const { text, from, to } = request;
     const mode = this.config!.authMode || 'key';
     const isEntra = mode.startsWith('entra');
-    const rustAuthMode = mode === 'entra-az-cli' ? 'az-cli' : (mode === 'entra-client-credentials' ? 'entra' : 'key');
+    const rustAuthMode = mode === 'entra-client-credentials' ? 'entra' : 'key';
 
     // Prefer native-side request (Tauri) to avoid CORS.
     const invoked = await this.tryInvoke<{ translated_text: string; detected_language?: string | null }>(
@@ -398,14 +393,6 @@ export class AzureTranslatorService {
     if (result === null) {
       throw new Error('Entra client credentials 仅在 Tauri 桌面端可用');
     }
-  }
-
-  async azCliCheckLogin(): Promise<boolean> {
-    const result = await this.tryInvoke<boolean>('az_cli_check_login', {});
-    if (result === null) {
-      throw new Error('Azure CLI check 仅在 Tauri 桌面端可用');
-    }
-    return result;
   }
 
   async entraTokenStatus(): Promise<boolean> {

@@ -113,159 +113,7 @@ async fn client_credentials_request(
   })
 }
 
-// ── Azure CLI token cache ───────────────────────────────────────────────────
-
-struct AzCliCachedToken {
-  token: String,
-  expires_on: u64,
-}
-
-static AZ_CLI_TOKEN_CACHE: OnceLock<Mutex<Option<AzCliCachedToken>>> = OnceLock::new();
-static STS_TOKEN_CACHE: OnceLock<Mutex<Option<AzCliCachedToken>>> = OnceLock::new();
-
-/// Obtain an AAD token for Azure Cognitive Services via Azure CLI.
-/// Tokens are cached and automatically refreshed 5 minutes before expiry.
-fn get_aad_token_sync() -> Result<String, String> {
-  let cache = AZ_CLI_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
-
-  // Check cache
-  {
-    let guard = cache.lock().map_err(|e| format!("Token cache lock error: {e}"))?;
-    if let Some(cached) = guard.as_ref() {
-      if now_epoch_secs() + 300 < cached.expires_on {
-        return Ok(cached.token.clone());
-      }
-    }
-  }
-
-  // Get new token via Azure CLI.
-  // On Windows, `az` is actually `az.cmd` so we must run it through `cmd /C`.
-  let output = if cfg!(target_os = "windows") {
-    std::process::Command::new("cmd")
-      .args([
-        "/C",
-        "az",
-        "account",
-        "get-access-token",
-        "--resource",
-        "https://cognitiveservices.azure.com",
-        "--output",
-        "json",
-      ])
-      .output()
-  } else {
-    std::process::Command::new("az")
-      .args([
-        "account",
-        "get-access-token",
-        "--resource",
-        "https://cognitiveservices.azure.com",
-        "--output",
-        "json",
-      ])
-      .output()
-  }
-  .map_err(|e| {
-    format!(
-      "Failed to run 'az' CLI: {e}. Please install Azure CLI and run 'az login'."
-    )
-  })?;
-
-  if !output.status.success() {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    return Err(format!(
-      "Azure CLI failed: {stderr}. Please run 'az login' first."
-    ));
-  }
-
-  let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-    .map_err(|e| format!("Failed to parse az cli output: {e}"))?;
-
-  let token = json
-    .get("accessToken")
-    .and_then(|v| v.as_str())
-    .ok_or("Missing accessToken in az cli output")?
-    .to_string();
-
-  let expires_on = json
-    .get("expires_on")
-    .and_then(|v| v.as_str())
-    .and_then(|s| s.parse::<u64>().ok())
-    .or_else(|| json.get("expires_on").and_then(|v| v.as_u64()))
-    .unwrap_or_else(|| now_epoch_secs() + 3600);
-
-  // Cache the token
-  {
-    let mut guard = cache.lock().map_err(|e| format!("Token cache lock error: {e}"))?;
-    *guard = Some(AzCliCachedToken {
-      token: token.clone(),
-      expires_on,
-    });
-  }
-
-  Ok(token)
-}
-
-/// Exchange an AAD token for a short-lived STS token via the resource's issueToken endpoint.
-/// Required for Speech (TTS) service. Cached for 8 minutes (STS tokens last ~10 min).
-async fn get_sts_token(translate_endpoint: &str) -> Result<String, String> {
-  let cache = STS_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
-
-  // Check cache (STS tokens expire in ~10 min, refresh at 8 min)
-  {
-    let guard = cache.lock().map_err(|e| format!("STS cache lock error: {e}"))?;
-    if let Some(cached) = guard.as_ref() {
-      if now_epoch_secs() < cached.expires_on {
-        return Ok(cached.token.clone());
-      }
-    }
-  }
-
-  let aad_token = get_aad_token_sync()?;
-
-  // Normalize endpoint to .cognitiveservices.azure.com
-  let base = translate_endpoint
-    .trim()
-    .trim_end_matches('/')
-    .replace(".services.ai.azure.com", ".cognitiveservices.azure.com")
-    .split("/translator")
-    .next()
-    .unwrap_or(translate_endpoint)
-    .to_string();
-
-  let sts_url = format!("{base}/sts/v1.0/issueToken");
-
-  let client = reqwest::Client::new();
-  let resp = client
-    .post(&sts_url)
-    .header("Authorization", format!("Bearer {aad_token}"))
-    .header("Content-Length", "0")
-    .send()
-    .await
-    .map_err(|e| format!("STS token exchange failed: {e}"))?;
-
-  let status = resp.status();
-  let sts_token = resp.text().await.map_err(|e| format!("STS read failed: {e}"))?;
-
-  if !status.is_success() {
-    return Err(format!("STS issueToken failed: {status}. {sts_token}"));
-  }
-
-  // Cache for 8 minutes
-  let expires_on = now_epoch_secs() + 480;
-
-  {
-    let mut guard = cache.lock().map_err(|e| format!("STS cache lock error: {e}"))?;
-    *guard = Some(AzCliCachedToken {
-      token: sts_token.clone(),
-      expires_on,
-    });
-  }
-
-  Ok(sts_token)
-}
-
-// ── Entra ID / Azure CLI Tauri commands ─────────────────────────────────────
+// ── Entra ID Tauri commands ─────────────────────────────────────────────────
 
 #[derive(serde::Deserialize)]
 struct EntraClientCredentialsArgs {
@@ -282,14 +130,6 @@ async fn entra_acquire_token_client_credentials(
   let mut guard = token_cache().lock().map_err(|_| "Token cache poisoned")?;
   *guard = Some(cache);
   Ok(())
-}
-
-#[tauri::command]
-fn az_cli_check_login() -> Result<bool, String> {
-  match get_aad_token_sync() {
-    Ok(_) => Ok(true),
-    Err(e) => Err(e),
-  }
 }
 
 #[tauri::command]
@@ -399,80 +239,7 @@ async fn translator_languages(args: LanguagesArgs) -> Result<serde_json::Value, 
 
 #[tauri::command]
 async fn translator_translate(args: TranslateArgs) -> Result<TranslateResult, String> {
-  let auth = args.auth_mode.as_deref().unwrap_or("key");
-
-  // For az-cli mode, use the v3.0 Translator API at cognitiveservices.azure.com with Bearer token.
-  // The preview API path (/translator/text/translate) does NOT accept Bearer tokens — only
-  // the standard v3.0 path works with AAD auth. This matches the reference repo approach.
-  // Note: v3.0 does not support deploymentName (LLM); it uses standard NMT translation.
-  if auth == "az-cli" {
-    let endpoint = args.translate_endpoint.trim().trim_end_matches('/');
-    let base_endpoint = endpoint
-      .replace(".services.ai.azure.com", ".cognitiveservices.azure.com")
-      .split("/translator")
-      .next()
-      .unwrap_or(endpoint)
-      .to_string();
-
-    // v3.0 URL: {base}/translator/text/v3.0/translate?to={to}[&from={from}]
-    let mut url_str = format!(
-      "{base_endpoint}/translator/text/v3.0/translate?to={}", args.to
-    );
-
-    if let Some(ref from) = args.from {
-      let from = from.trim();
-      if !from.is_empty() && from.to_lowercase() != "auto" {
-        url_str.push_str(&format!("&from={from}"));
-      }
-    }
-
-    let bearer_token = get_aad_token_sync()?;
-
-    // v3.0 body: [{"Text": "..."}]
-    let payload = serde_json::json!([{ "Text": args.text }]);
-
-    let client = reqwest::Client::new();
-    let resp = client
-      .post(&url_str)
-      .header("content-type", "application/json; charset=utf-8")
-      .header("Authorization", format!("Bearer {bearer_token}"))
-      .json(&payload)
-      .send()
-      .await
-      .map_err(|e| format!("Request failed: {e}"))?;
-
-    let resp_status = resp.status();
-    let resp_text = resp.text().await.map_err(|e| format!("Read response failed: {e}"))?;
-
-    if !resp_status.is_success() {
-      return Err(format!("Translate request failed: {resp_status}. {resp_text}"));
-    }
-
-    // v3.0 response: [{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"...","to":"zh-Hans"}]}]
-    let data: serde_json::Value = serde_json::from_str(&resp_text).map_err(|e| format!("Invalid JSON: {e}"))?;
-    let translated_text = data
-      .get(0)
-      .and_then(|v| v.get("translations"))
-      .and_then(|v| v.get(0))
-      .and_then(|v| v.get("text"))
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| "Translate response missing [0].translations[0].text".to_string())?
-      .to_string();
-
-    let detected_language = data
-      .get(0)
-      .and_then(|v| v.get("detectedLanguage"))
-      .and_then(|v| v.get("language"))
-      .and_then(|v| v.as_str())
-      .map(|s| s.to_string());
-
-    return Ok(TranslateResult {
-      translated_text,
-      detected_language,
-    });
-  }
-
-  // key / entra modes: use the preview API as before
+  // key / entra modes: use the preview API.
   let base = reqwest::Url::parse(&args.translate_endpoint)
     .map_err(|e| format!("Invalid translate endpoint: {e}"))?;
   let url = with_api_version(base, "2025-10-01-preview");
@@ -534,7 +301,6 @@ async fn translator_translate(args: TranslateArgs) -> Result<TranslateResult, St
 
   let bearer_token = match auth {
     "entra" => Some(get_valid_token().await?),
-    "az-cli" => Some(get_aad_token_sync()?),
     _ => None,
   };
 
@@ -610,9 +376,8 @@ struct TtsSynthesizeArgs {
   /// Preferred language/locale (e.g. "zh-CN", "en-US", "en").
   lang: String,
   text: String,
-  auth_mode: Option<String>,          // "key" (default) | "entra" | "az-cli"
+  auth_mode: Option<String>,          // "key" (default) | "entra"
   resource_id: Option<String>,         // Required for Entra client-credentials TTS
-  translate_endpoint: Option<String>,  // Required for az-cli TTS (STS token exchange)
 }
 
 #[derive(serde::Serialize)]
@@ -757,15 +522,6 @@ async fn tts_synthesize(args: TtsSynthesizeArgs) -> Result<TtsSynthesizeResult, 
       let token = get_valid_token().await?;
       Some(format!("aad#{}#{}", resource_id.trim(), token))
     }
-    "az-cli" => {
-      // Azure CLI: exchange AAD token for STS token via issueToken endpoint
-      let endpoint = args
-        .translate_endpoint
-        .as_deref()
-        .ok_or("Translate endpoint is required for Azure CLI TTS authentication")?;
-      let sts_token = get_sts_token(endpoint).await?;
-      Some(sts_token)
-    }
     _ => None,
   };
 
@@ -856,7 +612,6 @@ async fn tts_synthesize(args: TtsSynthesizeArgs) -> Result<TtsSynthesizeResult, 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
     .plugin(tauri_plugin_store::Builder::new().build())
     .plugin(tauri_plugin_sql::Builder::new().build())
@@ -866,7 +621,6 @@ pub fn run() {
       tts_synthesize,
       set_always_on_top,
       entra_acquire_token_client_credentials,
-      az_cli_check_login,
       entra_clear_token,
       entra_token_status,
     ])
